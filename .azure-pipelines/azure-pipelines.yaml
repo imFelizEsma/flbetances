@@ -1,0 +1,186 @@
+trigger:
+  - main
+
+pool:
+  name: Default
+
+parameters:
+  - name: sonarQubeScenario
+    displayName: "Setup SonarQube Scenario"
+    type: string
+    default: "Exitoso"
+    values:
+      - "Exitoso"
+      - "Fallido"
+
+variables:
+  - group: sonarCloudServiceConnection
+  - group: DockerAndKubernetes
+
+stages:
+- stage: BackgroundTasks
+  displayName: "Parallel Bash Scripting Tasks"
+  jobs:
+  - job: HelloWorldParallel
+    displayName: "Imprimir Hola Mundo 10 veces"
+    steps:
+    - powershell: |
+        for ($i=1; $i -le 10; $i++) {
+          Write-Host "Hola Mundo $i"
+        }
+      displayName: "Run Hello World Loop (PowerShell)"
+
+  - job: DateFilesParallel
+    displayName: "Crear 10 archivos con fecha"
+    dependsOn: [] 
+    steps:
+    - powershell: |
+        $date = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
+        New-Item -ItemType Directory -Force -Path "temp_files" | Out-Null
+        for ($i=1; $i -le 10; $i++) {
+          New-Item -ItemType File -Path "temp_files/file_${i}_${date}.txt" | Out-Null
+        }
+        Write-Host "Archivos creados:"
+        Get-ChildItem -Path "temp_files"
+      displayName: "Date Files Creation (PowerShell)"
+
+- stage: BuildAndAnalyze
+  displayName: "Build, Test and SonarQube"
+  dependsOn: BackgroundTasks
+  jobs:
+  - job: BuildAndSonar
+    displayName: "Build and run Code Quality"
+    steps:
+    - task: NodeTool@0
+      inputs:
+        versionSpec: '18.x'
+      displayName: 'Use Node.js 18'
+      
+    - powershell: |
+        cd nodejs-app
+        npm install
+      displayName: "Install Application Dependencies (PowerShell)"
+
+    - powershell: |
+        if ("${{ parameters.sonarQubeScenario }}" -eq "Fallido") {
+          Write-Host "Inyectando vulnerabilidades para forzar la falla nativa del Quality Gate de SonarQube..."
+          
+          $badCode = @"
+          
+          // --- CODIGO INYECTADO PARA ESCENARIO FALLIDO ---
+          const dbPassword = `"SuperSecretHardcodedPassword!`";
+          const awsKey = `"AKIAIOSFODNN7EXAMPLE`";
+          function ExecuteUnsafe() {
+            var userInput = `"console.log('test')`";
+            eval(userInput); // Security Hotspot / Vulnerability
+            if(true){ if(true){ if(true){ console.log(`"Cognitive complexity!`"); } } }
+          }
+          ExecuteUnsafe();
+          ExecuteUnsafe();
+        "@
+          
+          Add-Content -Path "nodejs-app/server.js" -Value $badCode
+        } else {
+          Write-Host "Escenario de SonarQube exitoso. El código se analizará limpio sin inyecciones."
+        }
+      displayName: "Simulación Realista: Inyección de Deuda Técnica (PowerShell)"
+
+    - task: SonarCloudPrepare@4
+      inputs:
+        SonarCloud: 'sonarCloudServiceConnection'
+        organization: '$(organization)'
+        scannerMode: 'CLI'
+        configMode: 'manual'
+        cliProjectKey: '$(projectKey)'
+        cliProjectName: 'Slack Clone App'
+        extraProperties: |
+          sonar.qualitygate.wait=true
+          sonar.qualitygate.timeout=300
+      displayName: 'Prepare SonarCloud Analysis (Con Quality Gate Enforced)'
+
+    - task: SonarCloudAnalyze@4
+      displayName: 'Run SonarCloud Analysis'
+
+    - task: SonarCloudPublish@4
+      displayName: 'Publish Quality Gate Result'
+
+    - task: Docker@2
+      displayName: "Build and Push Frontend"
+      inputs:
+        command: buildAndPush
+        repository: "$(imageRepositoryFrontend)"
+        dockerfile: "nodejs-app/Dockerfile"
+        containerRegistry: "$(dockerRegistryServiceConnection)"
+        tags: |
+          $(Build.BuildId)
+          latest
+
+
+
+    - task: PublishPipelineArtifact@1
+      inputs:
+        targetPath: '$(Build.SourcesDirectory)/environment'
+        artifact: 'manifest'
+        publishLocation: 'pipeline'
+
+- stage: Deploy
+  displayName: "Deploy to Kubernetes"
+  dependsOn: BuildAndAnalyze
+  condition: succeeded()
+  jobs:
+  - deployment: DeployApp
+    displayName: "Deploy Slack Clone to AKS"
+    environment: 'development'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              buildType: 'current'
+              artifactName: 'manifest'
+              targetPath: '$(Pipeline.Workspace)/manifest'
+
+          - powershell: |
+              $manifestPath = "$(Pipeline.Workspace)/manifest"
+
+              $replacements = @{
+                '#{containerRegistry}#'        = '$(containerRegistry)'
+                '#{imageRepositoryFrontend}#'  = '$(imageRepositoryFrontend)'
+                '#{BuildId}#'                  = '$(Build.BuildId)'
+              }
+
+              $files = Get-ChildItem -Path $manifestPath -Filter *.yaml -File -Recurse
+
+              foreach ($file in $files) {
+                Write-Host "Processing $($file.FullName)"
+                $content = Get-Content $file.FullName -Raw
+
+                foreach ($token in $replacements.Keys) {
+                  $value = $replacements[$token]
+                  $content = $content.Replace($token, $value)
+                }
+
+                Set-Content -Path $file.FullName -Value $content -NoNewline
+              }
+
+              Write-Host "Token replacement completed."
+            displayName: "Replace manifest tokens"
+
+          - powershell: |
+              Write-Host "---- frontend-deployment.yaml ----"
+              Get-Content "$(Pipeline.Workspace)/manifest/frontend-deployment.yaml"
+            displayName: "Inspect rendered manifests"
+
+          - task: KubernetesManifest@1
+            displayName: "Deploy Frontend & Ingress"
+            inputs:
+              action: 'deploy'
+              kubernetesServiceConnection: '$(kubernetesServiceConnection)'
+              namespace: 'default'
+              manifests: |
+                $(Pipeline.Workspace)/manifest/frontend-deployment.yaml
+                $(Pipeline.Workspace)/manifest/frontend-service.yaml
+                $(Pipeline.Workspace)/manifest/ingress.yaml
+              containers: |
+                $(containerRegistry)/$(imageRepositoryFrontend):$(Build.BuildId)

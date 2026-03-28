@@ -1,0 +1,12 @@
+{
+    "name": "app-nodejs-velazques",
+    "version": "1.0.0",
+    "description": "Aplicación NodeJS para AKS Velazquez",
+    "main": "server.js",
+    "scripts": {
+        "start": "node server.js"
+    },
+    "dependencies": {
+        "express": "4.18.2"
+    }
+}

@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: slackfrontend
+  labels:
+    app: slackfrontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: slackfrontend
+  template:
+    metadata:
+      labels:
+        app: slackfrontend
+    spec:
+      containers:
+      - name: slackfrontend
+        image: #{containerRegistry}#/#{imageRepositoryFrontend}#:#{BuildId}#
+        ports:
+        - containerPort: 3000
+        resources:
+          limits:
+            cpu: "200m"
+            memory: "256Mi"
+          requests:
+            cpu: "100m"
+            memory: "128Mi"
